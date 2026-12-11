@@ -57,8 +57,29 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
         val refresh = inputData.getBoolean(KEY_REFRESH, false)
         val time = SimpleDateFormat("d MMM, HH:mm", Locale.forLanguageTag("es-PY")).format(Date())
 
-        // Condiciones para no hacer nada: monitoreo apagado (si no es manual ni al abrir) o sin departamentos elegidos
+        // Condición para no hacer nada: monitoreo apagado (si no es manual ni al abrir)
         if (!manual && !refresh && !cfg.enabled) return Result.success()
+
+        // 1) Avisos meteorológicos (página de avisos)
+        val result = checkAlerts(prefs, cfg, manual, refresh, time)
+        // 2) Boletines especiales (solo si el usuario activó la opción). Es independiente: si falla,
+        //    no afecta al resultado de los avisos.
+        if (cfg.watchBulletins) checkBulletin(prefs, cfg)
+        return result
+    }
+
+    /**
+     * Revisión de la página de avisos (la lógica original de la app). Devuelve el mismo resultado que
+     * antes: success, retry (revisión programada fallida) o failure (revisión manual o al abrir fallida).
+     */
+    private suspend fun checkAlerts(
+        prefs: Prefs,
+        cfg: WatchConfig,
+        manual: Boolean,
+        refresh: Boolean,
+        time: String,
+    ): Result {
+        // Sin departamentos elegidos no se revisan los avisos
         if (cfg.departments.isEmpty()) {
             if (manual) prefs.lastStatus = "Revisión del $time: selecciona al menos un departamento"
             return Result.success()
@@ -170,6 +191,138 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
     }
 
     /**
+     * Revisa la página de boletines especiales ([BULLETIN_URL]).
+     *
+     * Si la página trae un boletín (ver [SnapshotStore.bulletinSection]) y es nuevo o cambió (se compara su hash),
+     * lo guarda y notifica, con la app en segundo plano. A diferencia de los avisos, el boletín se notifica
+     * aunque no nombre departamentos, porque suele referirse a todo el territorio; si menciona alguno de los
+     * elegidos, la notificación lo indica. También descarga la imagen del boletín (el cartel con el mapa y la
+     * tabla de sectores) para mostrarla en la app. Si la página ya no trae boletín, se borra el guardado y su imagen.
+     * Cualquier error de red se ignora: se reintenta en la próxima revisión.
+     */
+    private suspend fun checkBulletin(prefs: Prefs, cfg: WatchConfig) {
+        runCatching {
+            val body = withContext(Dispatchers.IO) { fetch(BULLETIN_URL) }
+            val text = withContext(Dispatchers.Default) { SnapshotStore.htmlToText(body) }
+            val section = SnapshotStore.bulletinSection(text)
+            if (section.isBlank()) {
+                clearSavedBulletin(prefs)
+                return@runCatching
+            }
+            val hash = section.hashCode().toString()
+            val missing = SnapshotStore.file(applicationContext, prefs.lastBulletin) == null
+            val changed = hash != prefs.lastBulletinHash || missing
+
+            if (changed) {
+                prefs.lastBulletin = SnapshotStore.saveBulletin(applicationContext, section)
+                prefs.lastBulletinHash = hash
+                // Boletín nuevo: se borra ya la imagen del anterior, antes de buscar la nueva
+                clearSavedBulletinImage(prefs)
+            }
+
+            // Imagen del boletín: se busca en el HTML y se descarga si el boletín es nuevo, si la imagen cambió
+            // o si todavía no está guardada. Si falla, no se pierde el boletín: solo no se muestra la imagen.
+            val imageUrl = withContext(Dispatchers.Default) {
+                SnapshotStore.findBulletinMediaUrl(body, BULLETIN_URL)
+            }
+            if (imageUrl == null) {
+                // El boletín no trae imagen: se borra la de uno anterior para no mostrarla por error
+                if (prefs.lastBulletinImage.isNotEmpty() || prefs.lastBulletinImageUrl.isNotEmpty()) {
+                    clearSavedBulletinImage(prefs)
+                }
+            } else {
+                val imageMissing = SnapshotStore.imageFile(applicationContext, prefs.lastBulletinImage) == null
+                if (changed || imageUrl != prefs.lastBulletinImageUrl || imageMissing) {
+                    val saved = runCatching {
+                        val bytes = withContext(Dispatchers.IO) {
+                            val raw = fetchBytes(imageUrl)
+                            // Si el cartel está publicado como PDF, se guarda su primera página como imagen
+                            if (SnapshotStore.isPdf(raw)) SnapshotStore.renderPdfFirstPage(
+                                applicationContext,
+                                raw
+                            ) else raw
+                        }
+                        bytes?.let { SnapshotStore.saveImage(applicationContext, it, bulletin = true) }
+                    }.getOrNull()
+                    if (saved != null) {
+                        prefs.lastBulletinImage = saved
+                        prefs.lastBulletinImageUrl = imageUrl
+                    } else {
+                        clearSavedBulletinImage(prefs)
+                    }
+                }
+            }
+
+            // Con la app en primer plano no se notifica: el boletín ya se ve en pantalla
+            if (changed && !Foreground.isActive) {
+                notifyBulletin(section, Departments.findAffected(section, cfg.departments))
+            }
+        }
+    }
+
+    /** Borra el boletín guardado, su imagen y su huella, para que uno futuro idéntico vuelva a guardarse y notificarse. */
+    private fun clearSavedBulletin(prefs: Prefs) {
+        if (prefs.lastBulletin.isNotEmpty()) SnapshotStore.clearBulletin(applicationContext)
+        prefs.lastBulletin = ""
+        prefs.lastBulletinHash = ""
+        clearSavedBulletinImage(prefs)
+    }
+
+    /** Borra la imagen del boletín guardada y su dirección, para que la pantalla principal no muestre una imagen vieja. */
+    private fun clearSavedBulletinImage(prefs: Prefs) {
+        SnapshotStore.clearBulletinImages(applicationContext)
+        prefs.lastBulletinImage = ""
+        prefs.lastBulletinImageUrl = ""
+    }
+
+    /**
+     * Muestra la notificación del boletín especial: de título, el evento previsto; de texto expandible,
+     * el boletín completo (y los departamentos elegidos que menciona, si los hay).
+     * Devuelve false si no hay permiso para notificar (Android 13 o superior).
+     */
+    private fun notifyBulletin(section: String, affected: List<Department>): Boolean {
+        val ctx = applicationContext
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) return false
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "Avisos meteorológicos", NotificationManager.IMPORTANCE_HIGH
+            )
+            ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+
+        val openApp = Intent(ctx, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            ctx, 1, openApp, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        // Primera línea del boletín ("Evento meteorológico previsto: ...") como resumen
+        val headline = section.lines().firstOrNull()?.trim().orEmpty().ifEmpty { "Boletín especial" }
+        val extra = if (affected.isNotEmpty()) {
+            "\nMenciona: " + affected.joinToString(", ") { it.label }
+        } else {
+            ""
+        }
+        val notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Boletín meteorológico especial")
+            .setContentText(headline)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(section.take(1_500) + extra))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+
+        // Id propio: no reemplaza a la notificación de los avisos
+        NotificationManagerCompat.from(ctx).notify(NOTIF_ID_BULLETIN, notification)
+        return true
+    }
+
+    /**
      * Descarga la página con una petición HTTP GET y devuelve el HTML como texto.
      * Usa 15 segundos de espera máxima y lanza una excepción si el servidor no responde con código 2xx.
      * La conexión siempre se cierra al terminar.
@@ -202,7 +355,7 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
             conn.readTimeout = 15_000
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("User-Agent", "AvisosMeteorologicos/1.0")
-            conn.setRequestProperty("Accept", "image/*")
+            conn.setRequestProperty("Accept", "image/*,application/pdf,*/*;q=0.8")
             try {
                 val code = conn.responseCode
                 if (code in listOf(301, 302, 303, 307, 308)) {
@@ -309,6 +462,9 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
 
         /** Identificador de la notificación; al ser fijo, cada aviso nuevo sustituye al anterior. */
         const val NOTIF_ID = 1001
+
+        /** Identificador de la notificación de los boletines especiales (distinto del de los avisos). */
+        const val NOTIF_ID_BULLETIN = 1002
 
         /** Clave del dato de entrada que indica que la revisión la pidió el usuario con "Revisar ahora". */
         const val KEY_MANUAL = "manual"

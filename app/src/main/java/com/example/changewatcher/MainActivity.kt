@@ -201,6 +201,8 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
     val prefs = remember { Prefs(ctx) }
     // Departamentos elegidos en Configuración; se usan para resaltarlos en el aviso
     val selected = remember { prefs.load().departments }
+    // ¿Se vigilan también los boletines especiales? (se lee al abrir la pantalla; Configuración la recrea al volver)
+    val watchBulletins = remember { prefs.load().watchBulletins }
 
     var lastCheck by remember { mutableStateOf(prefs.lastCheckMillis) }       // hora de la última actualización (0 = ninguna)
     var error by remember { mutableStateOf<String?>(null) }                   // error visible
@@ -211,6 +213,11 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
     var imageName by remember { mutableStateOf(prefs.lastImage) }             // archivo de la imagen del último aviso
     var alertImage by remember { mutableStateOf<ImageBitmap?>(null) }         // imagen del aviso ya leída (null = sin imagen)
     var showImage by rememberSaveable { mutableStateOf(false) }               // true = imagen ampliada a pantalla completa
+    var bulletinName by remember { mutableStateOf(prefs.lastBulletin) }       // archivo del último boletín especial guardado
+    var bulletinText by remember { mutableStateOf<String?>(null) }            // texto del boletín (null = cargando o sin boletín)
+    var bulletinImageName by remember { mutableStateOf(prefs.lastBulletinImage) } // archivo de la imagen del boletín
+    var bulletinImage by remember { mutableStateOf<ImageBitmap?>(null) }      // imagen del boletín ya leída (null = sin imagen)
+    var showBulletinImage by rememberSaveable { mutableStateOf(false) }       // true = imagen del boletín ampliada
 
     val askNotificationPermission = rememberNotificationPermissionAsker()
 
@@ -243,6 +250,30 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
         }
     }
 
+    // Carga el texto del último boletín especial guardado. Se repite cada vez que cambia el archivo.
+    LaunchedEffect(bulletinName) {
+        bulletinText = if (bulletinName.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                SnapshotStore.file(ctx, bulletinName)?.let { f -> runCatching { f.readText() }.getOrNull() } ?: ""
+            }
+        }
+    }
+
+    // Carga la imagen del boletín (reducida si es enorme). Se repite cada vez que cambia el archivo.
+    LaunchedEffect(bulletinImageName) {
+        bulletinImage = if (bulletinImageName.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                SnapshotStore.imageFile(ctx, bulletinImageName)?.let { f ->
+                    runCatching { SnapshotStore.decodeImage(f)?.asImageBitmap() }.getOrNull()
+                }
+            }
+        }
+    }
+
     // Carga la imagen del aviso (reducida si es enorme). Se repite cada vez que cambia el archivo.
     LaunchedEffect(imageName) {
         alertImage = if (imageName.isBlank()) {
@@ -266,6 +297,8 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
                 lastCheck = prefs.lastCheckMillis
                 snapshotName = prefs.lastSnapshot
                 imageName = prefs.lastImage
+                bulletinName = prefs.lastBulletin
+                bulletinImageName = prefs.lastBulletinImage
             }
         }
     }
@@ -273,13 +306,15 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
     // Al entrar a la app (y cada vez que vuelve a primer plano) se hace un refresh con lo guardado en ajustes.
     LaunchedEffect(refreshTick) {
         if (refreshTick == 0) return@LaunchedEffect
-        if (prefs.load().departments.isEmpty()) return@LaunchedEffect
+        val cfg = prefs.load()
+        if (cfg.departments.isEmpty() && !cfg.watchBulletins) return@LaunchedEffect
         startRefresh()
     }
 
     /** Acción del icono de actualizar: valida que haya departamentos, pide el permiso de notificaciones y revisa. */
     fun onRefreshClick() {
-        if (prefs.load().departments.isEmpty()) {
+        val cfg = prefs.load()
+        if (cfg.departments.isEmpty() && !cfg.watchBulletins) {
             error = "Selecciona al menos un departamento en Configuración"
         } else {
             error = null
@@ -426,12 +461,130 @@ fun WatcherScreen(refreshTick: Int, onOpenSettings: () -> Unit) {
                 }
             }
         }
+
+        // Boletín meteorológico especial (solo si se activó en Configuración)
+        if (watchBulletins) {
+            BulletinCard(
+                name = bulletinName,
+                text = bulletinText,
+                image = bulletinImage,
+                onImageClick = { showBulletinImage = true },
+                selected = selected,
+                colors = alertColors,
+            )
+        }
     }
 
     // Imagen ampliada a pantalla completa
     val fullImage = alertImage
     if (showImage && fullImage != null) {
         ImageViewerDialog(fullImage, onDismiss = { showImage = false })
+    }
+
+    // Imagen del boletín ampliada a pantalla completa
+    val fullBulletinImage = bulletinImage
+    if (showBulletinImage && fullBulletinImage != null) {
+        ImageViewerDialog(fullBulletinImage, onDismiss = { showBulletinImage = false })
+    }
+}
+
+/**
+ * Tarjeta del último boletín meteorológico especial guardado, con el mismo formato que el aviso
+ * (etiquetas en color de título, números de la fecha en rojo y departamentos elegidos resaltados),
+ * y los iconos de abrir la página de boletines y copiar el texto.
+ *
+ * @param name archivo del boletín guardado (vacío = no hay ninguno).
+ * @param text texto del boletín (null = cargando; vacío = no se pudo leer).
+ * @param image imagen del boletín (el cartel con el mapa y la tabla de sectores); null = el boletín no trae imagen.
+ * @param onImageClick se llama al tocar la imagen, para abrirla ampliada.
+ */
+@Composable
+private fun BulletinCard(
+    name: String,
+    text: String?,
+    image: ImageBitmap?,
+    onImageClick: () -> Unit,
+    selected: Set<String>,
+    colors: AlertColors,
+) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Boletín meteorológico especial", style = MaterialTheme.typography.titleMedium)
+            when {
+                name.isBlank() -> Text(
+                    "No hay ningún boletín especial publicado. Aquí aparecerá cuando la página publique uno.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                text == null -> Text("Cargando…", style = MaterialTheme.typography.bodyMedium)
+
+                text.isBlank() -> Text(
+                    "No se pudo leer el boletín guardado.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                else -> {
+                    val formatted = remember(text, selected, colors) { AlertFormatter.format(text, selected, colors) }
+                    val textColor = LocalContentColor.current.toArgb()
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth(),
+                        factory = { c ->
+                            TextView(c).apply {
+                                textSize = 16f
+                                setLineSpacing(0f, 1.3f)
+                            }
+                        },
+                        update = {
+                            it.text = formatted
+                            it.setTextColor(textColor)
+                        },
+                    )
+                }
+            }
+
+            // Imagen del boletín (si la página la trae); al tocarla se abre ampliada y con zoom
+            if (name.isNotBlank() && image != null) {
+                Image(
+                    bitmap = image,
+                    contentDescription = "Imagen del boletín. Toca para ampliar",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onImageClick() },
+                )
+                Text("Toca la imagen para ampliarla", style = MaterialTheme.typography.bodySmall)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Abre la página de boletines especiales en el navegador (ahí está también el PDF)
+                IconButton(onClick = {
+                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BULLETIN_URL)))
+                }) {
+                    Icon(OpenInNewIcon, contentDescription = "Abrir página de boletines")
+                }
+                // Copia el boletín al portapapeles
+                IconButton(
+                    enabled = !text.isNullOrBlank(),
+                    onClick = {
+                        val plain = AlertFormatter.format(text ?: "", selected, colors).toString()
+                        ctx.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("Boletín meteorológico especial", plain))
+                        Toast.makeText(ctx, "Boletín copiado al portapapeles", Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Icon(CopyIcon, contentDescription = "Copiar boletín")
+                }
+            }
+        }
     }
 }
 

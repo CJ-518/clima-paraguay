@@ -160,6 +160,7 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
         mutableStateOf(INTERVAL_OPTIONS.minByOrNull { abs(it - initial.intervalMinutes) } ?: 15L)
     }
     var enabled by remember { mutableStateOf(initial.enabled) }               // interruptor de monitoreo
+    var bulletins by remember { mutableStateOf(initial.watchBulletins) }      // también vigilar los boletines especiales
     var expanded by remember { mutableStateOf(false) }                        // menú de departamentos abierto o cerrado
     var message by remember { mutableStateOf<String?>(null) }                 // aviso informativo
     var error by remember { mutableStateOf<String?>(null) }                   // error de validación
@@ -244,13 +245,13 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
     fun setSelected(new: Set<String>) {
         selected = new
         error = null
-        prefs.save(WatchConfig(new, interval, enabled))
+        prefs.save(WatchConfig(new, interval, enabled, bulletins))
     }
 
     /** Cambia el intervalo, lo guarda y, si el monitoreo está activo, reprograma las revisiones. */
     fun setInterval(minutes: Long) {
         interval = minutes
-        val cfg = WatchConfig(selected, minutes, enabled)
+        val cfg = WatchConfig(selected, minutes, enabled, bulletins)
         prefs.save(cfg)
         if (enabled) applySchedule(ctx, cfg)
     }
@@ -290,7 +291,7 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
                     }
                     error = null
                     enabled = wantOn
-                    val cfg = WatchConfig(selected, interval, wantOn)
+                    val cfg = WatchConfig(selected, interval, wantOn, bulletins)
                     prefs.save(cfg)
                     // Al activar de nuevo, el aviso actual puede volver a guardarse y notificarse
                     prefs.lastAlertHash = ""
@@ -309,6 +310,25 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+
+        // ---- Boletines especiales: segunda página que se revisa junto con la de avisos ----
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(
+                checked = bulletins,
+                onCheckedChange = { on ->
+                    bulletins = on
+                    prefs.save(WatchConfig(selected, interval, enabled, on))
+                    // Al activar, el boletín que esté publicado ahora se guarda y se muestra en la pantalla principal
+                    if (on) prefs.lastBulletinHash = ""
+                },
+            )
+            Text("  Vigilar boletines especiales")
+        }
+        Text(
+            "Revisa además la página de Boletines Meteorológicos Especiales. Un boletín nuevo se notifica " +
+                    "aunque no nombre departamentos, porque suele referirse a todo el territorio.",
+            style = MaterialTheme.typography.bodySmall,
+        )
 
         // ---- Departamentos: minimizado hasta que se toca ----
         Text("Departamentos", style = MaterialTheme.typography.titleMedium)

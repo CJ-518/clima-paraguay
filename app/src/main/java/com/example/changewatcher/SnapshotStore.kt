@@ -3,6 +3,10 @@ package com.example.changewatcher
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import java.io.ByteArrayOutputStream
 import androidx.core.text.HtmlCompat
 import java.io.File
 import java.net.URL
@@ -30,7 +34,10 @@ object SnapshotStore {
     /** Límite de caracteres por archivo, para no llenar el almacenamiento con una página enorme. */
     private const val MAX_CHARS = 3_000_000
 
-    /** Subcarpeta de filesDir donde se guarda la imagen del aviso. */
+    /** Prefijo de los archivos de boletines especiales dentro de la carpeta de avisos. */
+    private const val BULLETIN_PREFIX = "b_"
+
+    /** Subcarpeta de filesDir donde se guardan las imágenes (la del aviso y, con prefijo "b_", la del boletín). */
     private const val IMAGE_DIR = "images"
 
     /** Marca temporal que se pone en lugar de cada <img> para saber en qué parte del texto estaba. */
@@ -45,7 +52,17 @@ object SnapshotStore {
     private val JUNK_WORDS = listOf(
         "logo", "icon", "favicon", "sprite", "avatar", "spinner", "loading", "blank", "pixel",
         "tracking", "facebook", "twitter", "instagram", "youtube", "whatsapp", "telegram", "tiktok",
+        "flag", "bandera", "europe",
     )
+
+    /** Extensiones de archivo que pueden ser el cartel del boletín (imagen o PDF). */
+    private val MEDIA_EXT = setOf("png", "jpg", "jpeg", "webp", "gif", "pdf")
+
+    /** Etiquetas que pueden apuntar al cartel del boletín: enlaces y objetos incrustados. */
+    private val MEDIA_TAG_REGEX = Regex("(?is)<(?:a|embed|object|iframe)\\b[^>]*>")
+
+    /** Pie de página del sitio: una línea "Inicio" o "Centro Meteorológico Nacional" (todo lo de ahí en adelante no es del boletín). */
+    private val FOOTER_REGEX = Regex("\\n(?:inicio\\n|centro meteorologico nacional)")
 
     /** Palabras que sugieren que la imagen es la del aviso (mapa de zonas afectadas, aviso, alerta…). */
     private val LIKELY_REGEX = Regex("aviso|alerta|warning|mapa|map|pronostic|zona|region")
@@ -62,10 +79,53 @@ object SnapshotStore {
         val name = "${System.currentTimeMillis()}.txt"
         val content = if (text.length > MAX_CHARS) text.substring(0, MAX_CHARS) else text
         File(dir(ctx), name).writeText(content)
+        // Solo se borran los avisos anteriores; el boletín especial (prefijo "b_") se guarda aparte
         dir(ctx).listFiles()?.forEach { f ->
-            if (f.name != name) f.delete()
+            if (f.name != name && !f.name.startsWith(BULLETIN_PREFIX)) f.delete()
         }
         return name
+    }
+
+    /**
+     * Guarda el texto de un boletín especial y devuelve el nombre del archivo ("b_" + hora + ".txt").
+     * Después de escribir, borra los boletines anteriores: solo queda el más nuevo. No toca el aviso guardado.
+     */
+    fun saveBulletin(ctx: Context, text: String): String {
+        val name = "$BULLETIN_PREFIX${System.currentTimeMillis()}.txt"
+        File(dir(ctx), name).writeText(if (text.length > MAX_CHARS) text.substring(0, MAX_CHARS) else text)
+        dir(ctx).listFiles()?.forEach { f ->
+            if (f.name != name && f.name.startsWith(BULLETIN_PREFIX)) f.delete()
+        }
+        return name
+    }
+
+    /** Borra el boletín especial guardado (cuando la página ya no tiene ninguno). */
+    fun clearBulletin(ctx: Context) {
+        dir(ctx).listFiles()?.forEach { f -> if (f.name.startsWith(BULLETIN_PREFIX)) f.delete() }
+    }
+
+    /**
+     * Recorta de [text] (la página de boletines ya convertida a texto) solo el boletín: desde la línea
+     * "Evento meteorológico previsto: ..." hasta antes del pie de página (la lista que empieza en "Inicio"
+     * o la dirección del Centro Meteorológico). Se descartan las líneas que son solo el nombre de un archivo
+     * (el enlace al PDF). Devuelve "" si la página no tiene boletín.
+     */
+    fun bulletinSection(text: String): String {
+        val lines = text.lines()
+        val marker = fold(BULLETIN_FROM.trim())
+        val startIdx = lines.indexOfFirst { fold(it).contains(marker) }
+        if (startIdx < 0) return ""
+        val fileNameLine = Regex("^[A-Za-z0-9_.\\-]+$")
+        val out = ArrayList<String>()
+        for (i in startIdx until lines.size) {
+            val line = lines[i].trim()
+            val f = fold(line)
+            if (i > startIdx && (f == "inicio" || f.startsWith("centro meteorologico nacional"))) break
+            if (line.isEmpty()) continue
+            if (fileNameLine.matches(line) && (line.contains('_') || line.contains('.'))) continue
+            out.add(line)
+        }
+        return out.joinToString("\n").take(6_000).trim()
     }
 
     /**
@@ -80,7 +140,7 @@ object SnapshotStore {
     }
 
     /** Momento en que se guardó el aviso (milisegundos desde 1970), leído del nombre del archivo. Null si el nombre no es válido. */
-    fun savedAt(name: String): Long? = name.substringBefore('.').toLongOrNull()
+    fun savedAt(name: String): Long? = name.removePrefix(BULLETIN_PREFIX).substringBefore('.').toLongOrNull()
 
     /** Quita del HTML los bloques que no son contenido visible (script, style, noscript, head, svg) y los comentarios. */
     private fun stripNonContent(html: String): String = html
@@ -195,14 +255,14 @@ object SnapshotStore {
      *  3. una imagen de aviso o mapa que esté antes del título.
      * Los logos, iconos e imágenes diminutas se descartan.
      */
-    fun findImageUrl(html: String, pageUrl: String): String? {
+    fun findImageUrl(html: String, pageUrl: String, from: String = SAVE_FROM): String? {
         val urls = ArrayList<String?>()
         val marked = stripNonContent(html).replace(IMG_TAG_REGEX) { m ->
             urls.add(imageUrlFromTag(m.value, pageUrl))
             "\n$IMG_TOKEN${urls.size - 1}@@\n"
         }
         val text = htmlToText(marked)
-        val markerAt = fold(text).indexOf(fold(SAVE_FROM.trim()))
+        val markerAt = fold(text).indexOf(fold(from.trim()))
         if (markerAt < 0) return null
 
         val found = IMG_TOKEN_REGEX.findAll(text).mapNotNull { m ->
@@ -215,6 +275,109 @@ object SnapshotStore {
         return after.firstOrNull { LIKELY_REGEX.containsMatchIn(it.lowercase()) }
             ?: after.firstOrNull()
             ?: before.firstOrNull { LIKELY_REGEX.containsMatchIn(it.lowercase()) }
+    }
+
+    /**
+     * Busca el cartel del boletín especial: la imagen (o el PDF) que la página muestra con el boletín.
+     * Devuelve su dirección completa, o null si no hay.
+     *
+     * A diferencia de [findImageUrl], solo mira la zona del boletín: desde el texto [from] hasta el pie de página
+     * (la lista que empieza en "Inicio" o la dirección del Centro Meteorológico). Así nunca toma una imagen del pie
+     * (logos, banderas, auspiciantes). Además de las etiquetas <img>, entiende enlaces y objetos incrustados
+     * que apunten a una imagen o a un PDF (el cartel puede estar publicado así).
+     *
+     * Orden de preferencia: imagen con nombre de boletín/aviso/mapa, cualquier otra imagen y, por último, un PDF.
+     */
+    fun findBulletinMediaUrl(html: String, pageUrl: String, from: String = BULLETIN_FROM): String? {
+        val urls = ArrayList<String?>()
+        var marked = stripNonContent(html).replace(IMG_TAG_REGEX) { m ->
+            urls.add(imageUrlFromTag(m.value, pageUrl))
+            "\n$IMG_TOKEN${urls.size - 1}@@\n"
+        }
+        marked = marked.replace(MEDIA_TAG_REGEX) { m ->
+            val url = mediaUrlFromTag(m.value, pageUrl)
+            if (url == null) {
+                m.value
+            } else {
+                urls.add(url)
+                "\n$IMG_TOKEN${urls.size - 1}@@\n" + m.value
+            }
+        }
+        val text = htmlToText(marked)
+        val folded = fold(text)
+        val startAt = folded.indexOf(fold(from.trim()))
+        if (startAt < 0) return null
+        val endAt = FOOTER_REGEX.find(folded, startAt)?.range?.first ?: text.length
+
+        val inRange = IMG_TOKEN_REGEX.findAll(text)
+            .filter { it.range.first in (startAt + 1) until endAt }
+            .mapNotNull { m -> urls.getOrNull(m.groupValues[1].toInt()) }
+            .distinct()
+            .toList()
+
+        fun isPdf(u: String) = u.substringBefore('?').lowercase().endsWith(".pdf")
+        val images = inRange.filter { !isPdf(it) }
+        return images.firstOrNull { LIKELY_REGEX.containsMatchIn(it.lowercase()) || it.lowercase().contains("bolet") }
+            ?: images.firstOrNull()
+            ?: inRange.firstOrNull()
+    }
+
+    /**
+     * Saca de una etiqueta <a>, <embed>, <object> o <iframe> la dirección completa de un archivo de imagen o PDF,
+     * o null si apunta a otra cosa.
+     */
+    private fun mediaUrlFromTag(tag: String, pageUrl: String): String? {
+        val attrs = HashMap<String, String>()
+        for (m in ATTR_REGEX.findAll(tag)) {
+            val value = m.groups[2]?.value ?: m.groups[3]?.value ?: m.groups[4]?.value ?: ""
+            attrs[m.groupValues[1].lowercase()] = value
+        }
+        val raw = listOf("href", "src", "data").mapNotNull { attrs[it]?.trim() }.firstOrNull { it.isNotEmpty() }
+            ?: return null
+        val absolute = runCatching {
+            URL(URL(pageUrl), raw.replace("&amp;", "&").replace(" ", "%20")).toString()
+        }.getOrNull() ?: return null
+        if (!absolute.startsWith("http://", true) && !absolute.startsWith("https://", true)) return null
+        val ext = absolute.substringBefore('?').substringBefore('#').substringAfterLast('.', "").lowercase()
+        if (ext !in MEDIA_EXT) return null
+        val lower = absolute.lowercase()
+        if (JUNK_WORDS.any { lower.contains(it) }) return null
+        return absolute
+    }
+
+    /** True si los bytes son un archivo PDF (empiezan con "%PDF"). */
+    fun isPdf(bytes: ByteArray): Boolean =
+        bytes.size > 4 && bytes[0] == '%'.code.toByte() && bytes[1] == 'P'.code.toByte() &&
+                bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte()
+
+    /**
+     * Dibuja la primera página de un PDF como imagen PNG (fondo blanco, [width] píxeles de ancho)
+     * y devuelve sus bytes, o null si el PDF no se pudo leer.
+     */
+    fun renderPdfFirstPage(ctx: Context, pdf: ByteArray, width: Int = 1600): ByteArray? {
+        val tmp = File(ctx.cacheDir, "bulletin_tmp.pdf")
+        return try {
+            tmp.writeBytes(pdf)
+            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    if (renderer.pageCount == 0) return null
+                    renderer.openPage(0).use { page ->
+                        val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val out = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        bmp.recycle()
+                        out.toByteArray()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            tmp.delete()
+        }
     }
 
     /**
@@ -259,16 +422,20 @@ object SnapshotStore {
 
     /**
      * Guarda los bytes de una imagen y devuelve el nombre del archivo, o null si no son una imagen válida.
-     * Solo se conserva la imagen más reciente: las anteriores se borran.
+     * Solo se conserva la imagen más reciente de cada tipo: las anteriores del mismo tipo se borran.
+     * Con [bulletin] en true es la imagen del boletín especial (nombre con prefijo "b_"); con false, la del aviso.
+     * Así la imagen del boletín y la del aviso conviven sin pisarse.
      */
-    fun saveImage(ctx: Context, bytes: ByteArray): String? {
+    fun saveImage(ctx: Context, bytes: ByteArray, bulletin: Boolean = false): String? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        val name = "${System.currentTimeMillis()}.img"
+        val name = (if (bulletin) BULLETIN_PREFIX else "") + "${System.currentTimeMillis()}.img"
         File(imageDir(ctx), name).writeBytes(bytes)
-        imageDir(ctx).listFiles()?.forEach { f -> if (f.name != name) f.delete() }
+        imageDir(ctx).listFiles()?.forEach { f ->
+            if (f.name != name && f.name.startsWith(BULLETIN_PREFIX) == bulletin) f.delete()
+        }
         return name
     }
 
@@ -279,9 +446,14 @@ object SnapshotStore {
         return if (f.exists()) f else null
     }
 
-    /** Borra la imagen guardada (cuando el aviso nuevo no trae imagen, para no mostrar la de otro aviso). */
+    /** Borra la imagen del aviso guardada (cuando el aviso nuevo no trae imagen, para no mostrar la de otro aviso). No toca la del boletín. */
     fun clearImages(ctx: Context) {
-        imageDir(ctx).listFiles()?.forEach { it.delete() }
+        imageDir(ctx).listFiles()?.forEach { f -> if (!f.name.startsWith(BULLETIN_PREFIX)) f.delete() }
+    }
+
+    /** Borra la imagen del boletín especial guardada. No toca la del aviso. */
+    fun clearBulletinImages(ctx: Context) {
+        imageDir(ctx).listFiles()?.forEach { f -> if (f.name.startsWith(BULLETIN_PREFIX)) f.delete() }
     }
 
     /**
