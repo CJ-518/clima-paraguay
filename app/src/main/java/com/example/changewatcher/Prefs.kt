@@ -47,6 +47,32 @@ const val SAVE_UNTIL = "Departamentos afectados"
  */
 const val NO_ALERT_TEXT = "No hay aviso meteorológico vigente"
 
+/** Una sección de la pantalla principal que se puede ordenar. */
+/** [label] es el nombre corto (botón inferior y lista de Configuración); [title] es el título de la pantalla. */
+data class ScreenSection(val id: String, val label: String, val title: String)
+
+/** Secciones de la pantalla principal y su orden por defecto. */
+object Sections {
+    val all: List<ScreenSection> = listOf(
+        ScreenSection("alerts", "Avisos", "Avisos meteorológicos"),
+        ScreenSection("bulletin", "Boletín", "Boletín especial"),
+        ScreenSection("forecast", "Pronóstico", "Pronóstico y comentarios"),
+    )
+
+    /** Orden por defecto (el de [all]). */
+    val DEFAULT: List<String> = all.map { it.id }
+
+    /** Deja solo ids conocidos y sin repetir, en el orden dado, y añade al final los que falten. */
+    fun normalize(saved: List<String>): List<String> {
+        val known = saved.filter { it in DEFAULT }.distinct()
+        return known + DEFAULT.filter { it !in known }
+    }
+
+    fun label(id: String): String = all.firstOrNull { it.id == id }?.label ?: id
+
+    fun title(id: String): String = all.firstOrNull { it.id == id }?.title ?: id
+}
+
 /**
  * Ajustes que elige el usuario.
  *
@@ -54,12 +80,20 @@ const val NO_ALERT_TEXT = "No hay aviso meteorológico vigente"
  * @param intervalMinutes cada cuántos minutos se revisa la página (WorkManager exige mínimo 15).
  * @param enabled true si el monitoreo periódico está activado.
  * @param watchBulletins true si, además de los avisos, se revisa la página de boletines especiales.
+ * @param showForecast true si se muestra en la pantalla principal el pronóstico de las ciudades elegidas.
+ * @param forecastCities nombres de las ciudades del pronóstico (ver [ForecastParser.CITIES]).
+ * @param showComment true si se muestra el último comentario de «Palabras del Meteorólogo».
+ * @param sectionOrder orden de los botones de la barra inferior (ids de [Sections]).
  */
 data class WatchConfig(
     val departments: Set<String> = emptySet(),
     val intervalMinutes: Long = 15,
     val enabled: Boolean = false,
     val watchBulletins: Boolean = false,
+    val showForecast: Boolean = true,
+    val forecastCities: Set<String> = setOf(ForecastParser.DEFAULT_CITY),
+    val showComment: Boolean = true,
+    val sectionOrder: List<String> = Sections.DEFAULT,
 )
 
 /**
@@ -76,6 +110,11 @@ class Prefs(context: Context) {
         intervalMinutes = sp.getLong("interval", 15),
         enabled = sp.getBoolean("enabled", false),
         watchBulletins = sp.getBoolean("watchBulletins", false),
+        showForecast = sp.getBoolean("showForecast", true),
+        forecastCities = (sp.getStringSet("forecastCities", null) ?: setOf(ForecastParser.DEFAULT_CITY)).toSet(),
+        showComment = sp.getBoolean("showComment", true),
+        sectionOrder = Sections.normalize(
+            (sp.getString("sectionOrder", "") ?: "").split(',').filter { it.isNotBlank() }),
     )
 
     /**
@@ -88,6 +127,10 @@ class Prefs(context: Context) {
             .putLong("interval", c.intervalMinutes)
             .putBoolean("enabled", c.enabled)
             .putBoolean("watchBulletins", c.watchBulletins)
+            .putBoolean("showForecast", c.showForecast)
+            .putStringSet("forecastCities", HashSet(c.forecastCities))
+            .putBoolean("showComment", c.showComment)
+            .putString("sectionOrder", Sections.normalize(c.sectionOrder).joinToString(","))
             .apply()
     }
 
@@ -196,4 +239,14 @@ class Prefs(context: Context) {
     var lastImageUrl: String
         get() = sp.getString("lastImageUrl", "") ?: ""
         set(v) = sp.edit().putString("lastImageUrl", v).apply()
+
+    /** Último pronóstico guardado, en el formato de [ForecastParser.serialize] (todas las ciudades de la página). */
+    var lastForecast: String
+        get() = sp.getString("lastForecast", "") ?: ""
+        set(v) = sp.edit().putString("lastForecast", v).apply()
+
+    /** Último comentario de «Palabras del Meteorólogo» guardado, en el formato de [ForecastParser.serialize]. */
+    var lastComment: String
+        get() = sp.getString("lastComment", "") ?: ""
+        set(v) = sp.edit().putString("lastComment", v).apply()
 }
