@@ -39,6 +39,8 @@ import java.util.Locale
  *  5. Busca la imagen que la página muestra con el aviso y la descarga (si es nueva) para verla en la app.
  *     El aviso guardado y su imagen se borran cuando sale un aviso nuevo o cuando la página ya no tiene aviso.
  *  6. Guarda un mensaje de estado que la pantalla principal muestra al usuario.
+ *  7. Aparte, si están activados, guarda el pronóstico por ciudad y el último comentario de «Palabras del
+ *     Meteorólogo» (ver ForecastParser.kt). Solo se muestran en la app; no generan notificaciones.
  */
 class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
 
@@ -65,6 +67,10 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
         // 2) Boletines especiales (solo si el usuario activó la opción). Es independiente: si falla,
         //    no afecta al resultado de los avisos.
         if (cfg.watchBulletins) checkBulletin(prefs, cfg)
+        // 3) Pronóstico y palabras del meteorólogo (solo se muestran en la app, no generan notificaciones).
+        //    También son independientes: un error aquí no afecta a los avisos.
+        if (cfg.showForecast) checkForecast(prefs)
+        if (cfg.showComment) checkComment(prefs)
         return result
     }
 
@@ -257,6 +263,39 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
             if (changed && !Foreground.isActive) {
                 notifyBulletin(section, Departments.findAffected(section, cfg.departments))
             }
+        }
+    }
+
+    /**
+     * Descarga la página de pronóstico ([FORECAST_URL]), guarda el pronóstico de todas las ciudades que trae
+     * y descarga los iconos del clima que todavía no estén en el teléfono. Si la página no se puede leer
+     * (error de red o formato desconocido), se conserva el último pronóstico guardado.
+     */
+    private suspend fun checkForecast(prefs: Prefs) {
+        runCatching {
+            val body = withContext(Dispatchers.IO) { fetch(FORECAST_URL) }
+            val cities = withContext(Dispatchers.Default) { ForecastParser.parseForecast(body) }
+            if (cities.isEmpty()) return@runCatching
+            prefs.lastForecast = ForecastParser.serialize(cities)
+            withContext(Dispatchers.IO) {
+                cities.flatMap { c -> c.days.map { it.icon } }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .forEach { ForecastParser.ensureIcon(applicationContext, it) }
+            }
+        }
+    }
+
+    /**
+     * Descarga la página «Palabras del Meteorólogo» ([METCOMMENT_URL]) y guarda el comentario más reciente.
+     * Si no se puede leer, se conserva el último guardado.
+     */
+    private suspend fun checkComment(prefs: Prefs) {
+        runCatching {
+            val body = withContext(Dispatchers.IO) { fetch(METCOMMENT_URL) }
+            val comment = withContext(Dispatchers.Default) { ForecastParser.parseLatestComment(body) }
+                ?: return@runCatching
+            prefs.lastComment = ForecastParser.serialize(comment)
         }
     }
 
