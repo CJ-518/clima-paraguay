@@ -8,22 +8,50 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import kotlin.math.roundToInt
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animate
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +67,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,8 +90,12 @@ import kotlin.math.abs
 /*
  * SettingsScreen.kt
  *
- * Pantalla de configuración: monitoreo, departamentos a vigilar, intervalo de revisión, apariencia
- * y la sección «Acerca de», que muestra la versión instalada, busca versiones nuevas en los Releases
+ * Pantalla de configuración, dividida en cuatro secciones con pestañas arriba (también se cambia de una a otra
+ * deslizando el dedo hacia los lados; se ve la sección vecina mientras se desliza):
+ *  - Notificaciones: interruptor principal, boletines especiales, departamentos a vigilar e intervalo de revisión.
+ *  - Pantalla: pronóstico, palabras del meteorólogo y orden de los botones inferiores.
+ *  - Apariencia: colores y modo claro u oscuro.
+ *  - Acerca de: muestra la versión instalada, busca versiones nuevas en los Releases
  * de GitHub (ver UpdateChecker.kt), las descarga e inicia su instalación, y tiene un botón para abrir
  * el repositorio del proyecto.
  * Los cambios de ajustes se guardan al instante (no hay botón Guardar).
@@ -131,6 +165,7 @@ private fun openUrl(ctx: Context, url: String) {
 private fun OptionRow(selected: Boolean, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Row(
         modifier = Modifier
+            .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(end = 12.dp),
@@ -142,14 +177,268 @@ private fun OptionRow(selected: Boolean, label: String, enabled: Boolean = true,
 }
 
 /**
- * Pantalla de configuración.
+ * Lista de secciones que se reordena arrastrando el asa (≡) de cada fila.
+ *
+ * Durante el arrastre la lista NO cambia: la fila arrastrada sigue al dedo y las demás se desplazan con una
+ * animación suave para dejar el hueco donde caerá, así se ve el resultado antes de soltar. Al soltar, la fila
+ * se acomoda en su lugar y entonces se llama a [onReorder] con el orden final (una sola vez por arrastre).
+ */
+@Composable
+private fun ReorderableSections(order: List<String>, onReorder: (List<String>) -> Unit) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val rowHeight = 52.dp
+    val rowHeightPx = with(density) { rowHeight.toPx() }
+    val scope = rememberCoroutineScope()
+    val currentOrder by rememberUpdatedState(order)
+    val currentOnReorder by rememberUpdatedState(onReorder)
+    var draggingId by remember { mutableStateOf<String?>(null) }   // fila que se está arrastrando
+    var dragOffset by remember { mutableFloatStateOf(0f) }         // cuánto se movió esa fila desde su lugar, en píxeles
+    var releasing by remember { mutableStateOf(false) }            // true mientras la fila soltada se acomoda
+
+    // Lugar donde caería la fila arrastrada si se soltara ahora
+    val fromIndex = draggingId?.let { order.indexOf(it) } ?: -1
+    val targetIndex = if (fromIndex < 0) -1 else {
+        (fromIndex + (dragOffset / rowHeightPx).roundToInt()).coerceIn(0, order.lastIndex)
+    }
+
+    /** Termina el arrastre: la fila se acomoda en su hueco (o vuelve a su lugar si se canceló) y se guarda el orden. */
+    fun finishDrag(commit: Boolean) {
+        val id = draggingId ?: return
+        if (releasing) return
+        val list = currentOrder
+        val from = list.indexOf(id)
+        val target = if (commit) {
+            (from + (dragOffset / rowHeightPx).roundToInt()).coerceIn(0, list.lastIndex)
+        } else {
+            from
+        }
+        releasing = true
+        scope.launch {
+            animate(
+                initialValue = dragOffset,
+                targetValue = (target - from) * rowHeightPx,
+                animationSpec = tween(durationMillis = 120),
+            ) { value, _ -> dragOffset = value }
+            draggingId = null
+            dragOffset = 0f
+            releasing = false
+            if (target != from) {
+                currentOnReorder(list.toMutableList().also { it.add(target, it.removeAt(from)) })
+            }
+        }
+    }
+
+    Column {
+        order.forEachIndexed { index, id ->
+            // La clave incluye el orden: al guardarse uno nuevo las filas se recrean ya en su lugar, sin animación
+            androidx.compose.runtime.key(id, order.joinToString(",")) {
+                val dragging = id == draggingId
+                // Cuánto se corre esta fila (si no es la arrastrada) para abrir el hueco de la fila arrastrada
+                val shiftTarget = when {
+                    fromIndex < 0 || dragging -> 0f
+                    fromIndex < targetIndex && index in (fromIndex + 1)..targetIndex -> -rowHeightPx
+                    fromIndex > targetIndex && index in targetIndex until fromIndex -> rowHeightPx
+                    else -> 0f
+                }
+                val shift by animateFloatAsState(
+                    targetValue = shiftTarget,
+                    animationSpec = tween(durationMillis = 150),
+                    label = "rowShift",
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(rowHeight)
+                        .zIndex(if (dragging) 1f else 0f)
+                        .graphicsLayer {
+                            translationY = if (dragging) dragOffset else shift
+                            shadowElevation = if (dragging) 8.dp.toPx() else 0f
+                        }
+                        .background(
+                            if (dragging) MaterialTheme.colorScheme.surfaceVariant
+                            else MaterialTheme.colorScheme.surface
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        DragHandleIcon,
+                        contentDescription = "Arrastrar para mover ${Sections.label(id)}",
+                        modifier = Modifier
+                            .size(rowHeight)
+                            .padding(14.dp)
+                            .pointerInput(id) {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        if (!releasing && draggingId == null) {
+                                            draggingId = id
+                                            dragOffset = 0f
+                                        }
+                                    },
+                                    onDragEnd = { if (draggingId == id) finishDrag(commit = true) },
+                                    onDragCancel = { if (draggingId == id) finishDrag(commit = false) },
+                                    onDrag = { change, amount ->
+                                        if (draggingId == id && !releasing) {
+                                            change.consume()
+                                            val list = currentOrder
+                                            val from = list.indexOf(id)
+                                            // La fila no puede salirse de la lista ni por arriba ni por abajo
+                                            dragOffset = (dragOffset + amount.y).coerceIn(
+                                                -from * rowHeightPx,
+                                                (list.lastIndex - from) * rowHeightPx,
+                                            )
+                                        }
+                                    },
+                                )
+                            },
+                    )
+                    Text(
+                        "${index + 1}. ${Sections.label(id)}",
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Asa para arrastrar (tres rayas), con el trazo del icono Material "Drag handle". */
+private val DragHandleIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "DragHandle",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).addPath(
+        pathData = addPathNodes("M20,9H4v2h16V9zM4,15h16v-2H4v2z"),
+        fill = SolidColor(Color.Black),
+    ).build()
+}
+
+/** Índice de la sección «Acerca de» dentro de Configuración (para abrirla directo, p. ej. desde el aviso de actualización). */
+const val SETTINGS_ABOUT_PAGE = 3
+
+/** Secciones de Configuración, en el orden de las pestañas. */
+private val SETTINGS_PAGES = listOf("Notificaciones", "Pantalla", "Apariencia", "Acerca de")
+
+/** Grupo de ajustes: un título de color arriba y, debajo, un recuadro con los ajustes relacionados. */
+@Composable
+private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 4.dp),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            content = content,
+        )
+    }
+}
+
+/** Texto de ayuda en letra pequeña y color suave. */
+@Composable
+private fun HintText(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** Ajuste con interruptor: título y explicación a la izquierda, interruptor a la derecha; se toca toda la fila. */
+@Composable
+private fun SwitchRow(
+    title: String,
+    description: String?,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    // Sin recorte redondeado: con esquinas de 8 dp la primera letra del título y de la última línea quedaban cortadas
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            if (description != null) HintText(description)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+/** Recuadro que muestra la selección actual y se abre o se cierra al tocarlo (departamentos, ciudades). */
+@Composable
+private fun SelectorHeader(label: String, summary: String, expanded: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(
+                summary,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = if (expanded) "Cerrar lista" else "Abrir lista",
+        )
+    }
+}
+
+/** Fila con casilla y texto; se puede tocar la fila entera o solo la casilla. */
+@Composable
+private fun CheckRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        Text(label)
+    }
+}
+
+/**
+ * Pantalla de configuración, dividida en secciones con pestañas arriba. También se cambia de sección
+ * deslizando el dedo hacia los lados.
  *
  * @param theme ajustes de apariencia actuales.
  * @param onThemeChange se llama con los ajustes nuevos cuando el usuario cambia la apariencia.
- * @param onBack vuelve a la pantalla principal.
+ * @param page índice de la sección abierta (0 = Notificaciones … [SETTINGS_ABOUT_PAGE] = Acerca de).
+ * @param onPageChange se llama cuando el usuario cambia de sección, con el índice nuevo.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit, onBack: () -> Unit) {
+fun SettingsScreen(
+    theme: ThemeSettings,
+    onThemeChange: (ThemeSettings) -> Unit,
+    page: Int = 0,
+    onPageChange: (Int) -> Unit = {},
+) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { Prefs(ctx) }
     val initial = remember { prefs.load() }
@@ -159,8 +448,13 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
         // Si lo guardado no es una de las opciones (versiones anteriores), se usa la más cercana
         mutableStateOf(INTERVAL_OPTIONS.minByOrNull { abs(it - initial.intervalMinutes) } ?: 15L)
     }
-    var enabled by remember { mutableStateOf(initial.enabled) }               // interruptor de monitoreo
+    var enabled by remember { mutableStateOf(initial.enabled) }               // interruptor de notificaciones
     var bulletins by remember { mutableStateOf(initial.watchBulletins) }      // también vigilar los boletines especiales
+    var showForecast by remember { mutableStateOf(initial.showForecast) }     // mostrar el pronóstico por ciudad
+    var cities by remember { mutableStateOf(initial.forecastCities) }         // ciudades del pronóstico marcadas
+    var showComment by remember { mutableStateOf(initial.showComment) }       // mostrar las palabras del meteorólogo
+    var order by remember { mutableStateOf(initial.sectionOrder) }            // orden de las secciones de la pantalla principal
+    var citiesExpanded by remember { mutableStateOf(false) }                  // lista de ciudades abierta o cerrada
     var expanded by remember { mutableStateOf(false) }                        // menú de departamentos abierto o cerrado
     var message by remember { mutableStateOf<String?>(null) }                 // aviso informativo
     var error by remember { mutableStateOf<String?>(null) }                   // error de validación
@@ -241,19 +535,68 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
         }
     }
 
+    /** Arma la configuración completa con lo que hay en pantalla (así ningún cambio pisa a otro ajuste). */
+    fun currentConfig(
+        departments: Set<String> = selected,
+        minutes: Long = interval,
+        monitoring: Boolean = enabled,
+        watchBulletins: Boolean = bulletins,
+    ) = WatchConfig(
+        departments = departments,
+        intervalMinutes = minutes,
+        enabled = monitoring,
+        watchBulletins = watchBulletins,
+        showForecast = showForecast,
+        forecastCities = cities,
+        showComment = showComment,
+        sectionOrder = order,
+    )
+
     /** Cambia los departamentos y guarda al instante. */
     fun setSelected(new: Set<String>) {
         selected = new
         error = null
-        prefs.save(WatchConfig(new, interval, enabled, bulletins))
+        prefs.save(currentConfig(departments = new))
     }
 
-    /** Cambia el intervalo, lo guarda y, si el monitoreo está activo, reprograma las revisiones. */
+    /** Cambia las ciudades del pronóstico y guarda al instante. */
+    fun setCities(new: Set<String>) {
+        cities = new
+        prefs.save(currentConfig())
+    }
+
+    /** Cambia el intervalo, lo guarda y, si las notificaciones están activas, reprograma las revisiones. */
     fun setInterval(minutes: Long) {
         interval = minutes
-        val cfg = WatchConfig(selected, minutes, enabled, bulletins)
+        val cfg = currentConfig(minutes = minutes)
         prefs.save(cfg)
         if (enabled) applySchedule(ctx, cfg)
+    }
+
+    /** Activa o desactiva las notificaciones: valida, pide permisos, guarda y programa (o cancela) las revisiones. */
+    fun toggleNotifications(wantOn: Boolean) {
+        if (wantOn) {
+            if (selected.isEmpty()) {
+                error = "Selecciona al menos un departamento"
+                return
+            }
+            askNotificationPermission()
+        }
+        error = null
+        enabled = wantOn
+        val cfg = currentConfig(monitoring = wantOn)
+        prefs.save(cfg)
+        // Al activar de nuevo, el aviso actual puede volver a guardarse y notificarse
+        prefs.lastAlertHash = ""
+        applySchedule(ctx, cfg)
+        // Android 12+: para alarmas exactas el usuario debe conceder el permiso en los ajustes.
+        // Mientras tanto se usa una alarma normal, que se vuelve exacta sola al concederlo.
+        message = null
+        if (wantOn && !AlarmScheduler.canScheduleExact(ctx)) {
+            message =
+                "Activa «Alarmas y recordatorios» para esta app y vuelve, para que las revisiones sean puntuales"
+            AlarmScheduler.openExactAlarmSettings(ctx)
+        }
     }
 
     // Texto que resume la selección mientras el menú está cerrado
@@ -263,270 +606,382 @@ fun SettingsScreen(theme: ThemeSettings, onThemeChange: (ThemeSettings) -> Unit,
         else -> Departments.byIds(selected).joinToString(", ") { it.label }
     }
 
+    // Texto que resume las ciudades del pronóstico mientras la lista está cerrada
+    val citiesSummary = when {
+        cities.isEmpty() -> "Ninguna seleccionada"
+        cities.size == ForecastParser.CITIES.size -> "Todas (${ForecastParser.CITIES.size})"
+        else -> ForecastParser.CITIES.filter { it in cities }.joinToString(", ")
+    }
+
     val dynamicSupported = Build.VERSION.SDK_INT >= 31
     val dynamicOn = theme.dynamic && dynamicSupported
+    val startPage = page.coerceIn(0, SETTINGS_PAGES.lastIndex)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        TextButton(onClick = onBack) { Text("← Volver") }
-        Text("Configuración", style = MaterialTheme.typography.headlineMedium)
+    // Las secciones están en un paginador: al deslizar se ve la sección vecina entrar junto a la actual.
+    // Si se desliza hacia atrás desde la primera (o hacia delante desde la última), el gesto pasa al paginador
+    // de las pestañas de la pantalla principal.
+    val pagerState = rememberPagerState(initialPage = startPage) { SETTINGS_PAGES.size }
+    val selectedPage = pagerState.currentPage
 
-        // ---- Monitoreo ----
-        Text("Monitoreo", style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(
-                checked = enabled,
-                onCheckedChange = { wantOn ->
-                    if (wantOn) {
-                        if (selected.isEmpty()) {
-                            error = "Selecciona al menos un departamento"
-                            return@Switch
-                        }
-                        askNotificationPermission()
-                    }
-                    error = null
-                    enabled = wantOn
-                    val cfg = WatchConfig(selected, interval, wantOn, bulletins)
-                    prefs.save(cfg)
-                    // Al activar de nuevo, el aviso actual puede volver a guardarse y notificarse
-                    prefs.lastAlertHash = ""
-                    applySchedule(ctx, cfg)
-                    // Android 12+: para alarmas exactas el usuario debe conceder el permiso en los ajustes.
-                    // Mientras tanto se usa una alarma normal, que se vuelve exacta sola al concederlo.
-                    message = null
-                    if (wantOn && !AlarmScheduler.canScheduleExact(ctx)) {
-                        message =
-                            "Activa «Alarmas y recordatorios» para esta app y vuelve, para que las revisiones sean puntuales"
-                        AlarmScheduler.openExactAlarmSettings(ctx)
-                    }
-                },
-            )
-            Text("  Monitoreo ${if (enabled) "ACTIVADO" else "DESACTIVADO"}")
-        }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    // Paginador -> ajustes: al terminar de deslizar se avisa de la sección en la que quedó
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }.collect { onPageChange(it) }
+    }
+    // Ajustes -> paginador: al tocar una pestaña (o abrir «Acerca de» desde el aviso de actualización) se desliza hasta ella
+    LaunchedEffect(page) {
+        val target = page.coerceIn(0, SETTINGS_PAGES.lastIndex)
+        if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
+    }
 
-        // ---- Boletines especiales: segunda página que se revisa junto con la de avisos ----
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(
-                checked = bulletins,
-                onCheckedChange = { on ->
-                    bulletins = on
-                    prefs.save(WatchConfig(selected, interval, enabled, on))
-                    // Al activar, el boletín que esté publicado ahora se guarda y se muestra en la pantalla principal
-                    if (on) prefs.lastBulletinHash = ""
-                },
-            )
-            Text("  Vigilar boletines especiales")
-        }
+    Column(modifier = Modifier.fillMaxSize()) {
         Text(
-            "Revisa además la página de Boletines Meteorológicos Especiales. Un boletín nuevo se notifica " +
-                    "aunque no nombre departamentos, porque suele referirse a todo el territorio.",
-            style = MaterialTheme.typography.bodySmall,
+            "Configuración",
+            style = MaterialTheme.typography.headlineMedium,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
         )
 
-        // ---- Departamentos: minimizado hasta que se toca ----
-        Text("Departamentos", style = MaterialTheme.typography.titleMedium)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Departamentos a vigilar", style = MaterialTheme.typography.labelMedium)
-                Text(
-                    summary,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+        // Pestañas de las secciones; se pueden tocar o cambiar deslizando el dedo sobre el contenido
+        ScrollableTabRow(selectedTabIndex = selectedPage, edgePadding = 8.dp) {
+            SETTINGS_PAGES.forEachIndexed { i, title ->
+                Tab(
+                    selected = i == selectedPage,
+                    onClick = { onPageChange(i) },
+                    text = { Text(title, maxLines = 1, softWrap = false) },
                 )
             }
-            Text(if (expanded) "▲" else "▼")
         }
 
-        if (expanded) {
-            // Atajos para marcar o desmarcar todos los departamentos
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { setSelected(Departments.all.map { it.id }.toSet()) }) {
-                    Text("Marcar todos")
-                }
-                TextButton(onClick = { setSelected(emptySet()) }) {
-                    Text("Desmarcar todos")
-                }
-            }
-
-            // Lista de departamentos con casilla; se puede tocar la fila entera o solo la casilla
-            Column {
-                Departments.all.forEach { d ->
-                    val checked = d.id in selected
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { setSelected(if (checked) selected - d.id else selected + d.id) },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = { on -> setSelected(if (on) selected + d.id else selected - d.id) },
-                        )
-                        Text(d.label)
-                    }
-                }
-            }
-        }
-        if (enabled && selected.isEmpty()) {
-            Text(
-                "Sin departamentos seleccionados no se hacen revisiones.",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-
-        // ---- Intervalo de revisión: tiempos predefinidos ----
-        Text("Intervalo de revisión", style = MaterialTheme.typography.titleMedium)
-        Column {
-            Text("Revisar cada (minutos)", style = MaterialTheme.typography.labelMedium)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                INTERVAL_OPTIONS.forEach { minutes ->
-                    OptionRow(selected = interval == minutes, label = "$minutes") { setInterval(minutes) }
-                }
-            }
-        }
-        Text(
-            "Android hace las revisiones periódicas aproximadamente en el intervalo indicado; " +
-                    "la hora exacta depende de la batería y de la red.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-
-        // ---- Apariencia ----
-        Text("Apariencia", style = MaterialTheme.typography.titleMedium)
-        Column {
-            Text("Colores", style = MaterialTheme.typography.labelMedium)
-            OptionRow(
-                selected = dynamicOn,
-                label = if (dynamicSupported) "Dinámico (colores del teléfono)" else "Dinámico (requiere Android 12)",
-                enabled = dynamicSupported,
-            ) { onThemeChange(theme.copy(dynamic = true)) }
-            OptionRow(selected = !dynamicOn, label = "Manual") { onThemeChange(theme.copy(dynamic = false)) }
-        }
-
-        // Color del tema manual: círculos de colores; el elegido lleva un borde
-        if (!dynamicOn) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val current = ACCENTS.firstOrNull { it.id == theme.accent } ?: ACCENTS[0]
-                Text("Color: ${current.label}", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ACCENTS.forEach { a ->
-                        val isSelected = a.id == current.id
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(a.primaryLight)
-                                .clickable { onThemeChange(theme.copy(accent = a.id)) }
-                                .then(
-                                    if (isSelected) {
-                                        Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                    } else {
-                                        Modifier
-                                    }
-                                ),
-                        )
-                    }
-                }
-            }
-        }
-
-        Column {
-            Text("Modo", style = MaterialTheme.typography.labelMedium)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ThemeMode.values().forEach { m ->
-                    OptionRow(selected = theme.mode == m, label = m.label) { onThemeChange(theme.copy(mode = m)) }
-                }
-            }
-        }
-
-        // ---- Acerca de ----
-        Text("Acerca de", style = MaterialTheme.typography.titleMedium)
-        Text("Clima Paraguay", style = MaterialTheme.typography.bodyLarge)
-        Text("Versión actual: $currentVersion", style = MaterialTheme.typography.bodyMedium)
-
-        // Búsqueda de actualizaciones en los Releases de GitHub
-        OutlinedButton(
-            enabled = !checking && !downloading,
-            onClick = { checkUpdates() },
-        ) { Text(if (checking) "Buscando…" else "Buscar actualizaciones") }
-        if (checking) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        updateMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-
-        // Versión nueva encontrada: notas, descarga con progreso e instalación
-        update?.let { release ->
-            val shape = RoundedCornerShape(12.dp)
+        // Cada sección es una página con su propio desplazamiento vertical
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+            // Más ágil: asienta más rápido y cambia de sección con menos recorrido; la vecina ya está lista
+            flingBehavior = PagerDefaults.flingBehavior(
+                state = pagerState,
+                snapAnimationSpec = spring(stiffness = Spring.StiffnessMedium),
+                snapPositionalThreshold = 0.25f,
+            ),
+            beyondBoundsPageCount = 1,
+        ) { pageIndex ->
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(shape)
-                    .border(1.dp, MaterialTheme.colorScheme.primary, shape)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                Text("Nueva versión disponible: ${release.versionName}", style = MaterialTheme.typography.titleSmall)
-                Text("Tienes la versión $currentVersion.", style = MaterialTheme.typography.bodySmall)
-                if (release.notes.isNotBlank()) {
-                    Text(
-                        release.notes.trim(),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                when (pageIndex) {
+                    // ---------------- Notificaciones ----------------
+                    0 -> {
+                        SettingsGroup("Avisos en el teléfono") {
+                            SwitchRow(
+                                title = "Notificaciones",
+                                description = if (enabled) {
+                                    "Activadas: la app revisa la página y te avisa cuando hay algo nuevo."
+                                } else {
+                                    "Desactivadas: la app no revisa la página en segundo plano."
+                                },
+                                checked = enabled,
+                                onCheckedChange = { toggleNotifications(it) },
+                            )
+                            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
 
-                val ready = downloadedFile
-                when {
-                    downloading -> {
-                        Text(
-                            if (progress >= 0f) "Descargando… ${(progress * 100).toInt()} %" else "Descargando…",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        if (progress >= 0f) {
-                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            // Boletines especiales: segunda página que se revisa junto con la de avisos
+                            SwitchRow(
+                                title = "Boletines especiales",
+                                description = "Revisa también la página de Boletines Meteorológicos Especiales. " +
+                                        "Un boletín nuevo se notifica aunque no nombre departamentos, " +
+                                        "porque suele referirse a todo el territorio.",
+                                checked = bulletins,
+                                onCheckedChange = { on ->
+                                    bulletins = on
+                                    prefs.save(currentConfig(watchBulletins = on))
+                                    // Al activar, el boletín que esté publicado ahora se guarda y se muestra en la pantalla principal
+                                    if (on) prefs.lastBulletinHash = ""
+                                },
+                            )
                         }
-                        Text(
-                            "Mantén esta pantalla abierta hasta que termine.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+
+                        // Departamentos: minimizado hasta que se toca
+                        SettingsGroup("Departamentos") {
+                            SelectorHeader(
+                                label = "Departamentos a vigilar",
+                                summary = summary,
+                                expanded = expanded,
+                                onClick = { expanded = !expanded },
+                            )
+                            if (expanded) {
+                                // Atajos para marcar o desmarcar todos los departamentos
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { setSelected(Departments.all.map { it.id }.toSet()) }) {
+                                        Text("Marcar todos")
+                                    }
+                                    TextButton(onClick = { setSelected(emptySet()) }) {
+                                        Text("Desmarcar todos")
+                                    }
+                                }
+                                Column {
+                                    Departments.all.forEach { d ->
+                                        val checked = d.id in selected
+                                        CheckRow(d.label, checked) { on ->
+                                            setSelected(if (on) selected + d.id else selected - d.id)
+                                        }
+                                    }
+                                }
+                            }
+                            if (enabled && selected.isEmpty()) {
+                                Text(
+                                    "Sin departamentos seleccionados no se hacen revisiones.",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+
+                        // Intervalo de revisión: tiempos predefinidos
+                        SettingsGroup("Frecuencia de revisión") {
+                            Text("Revisar cada (minutos)", style = MaterialTheme.typography.labelMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                INTERVAL_OPTIONS.forEach { minutes ->
+                                    val isSelected = interval == minutes
+                                    val label = "$minutes"
+                                    val padding = PaddingValues(horizontal = 0.dp)
+                                    if (isSelected) {
+                                        Button(
+                                            onClick = { setInterval(minutes) },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = padding,
+                                        ) { Text(label, maxLines = 1) }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { setInterval(minutes) },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = padding,
+                                        ) { Text(label, maxLines = 1) }
+                                    }
+                                }
+                            }
+                            HintText(
+                                "Android hace las revisiones aproximadamente en el intervalo indicado; " +
+                                        "la hora exacta depende de la batería y de la red."
+                            )
+                        }
                     }
 
-                    ready != null -> Button(onClick = { startInstall(ready) }) {
-                        Text("Instalar versión ${release.versionName}")
+                    // ---------------- Pantalla ----------------
+                    1 -> {
+                        SettingsGroup("Pronóstico") {
+                            SwitchRow(
+                                title = "Mostrar pronóstico",
+                                description = "Pronóstico de hoy y los dos días siguientes para las ciudades que elijas, " +
+                                        "tomado de la página de Pronósticos Meteorológicos. " +
+                                        "Solo se muestra en la app; no envía notificaciones.",
+                                checked = showForecast,
+                                onCheckedChange = { on ->
+                                    showForecast = on
+                                    prefs.save(currentConfig())
+                                },
+                            )
+                            if (showForecast) {
+                                SelectorHeader(
+                                    label = "Ciudades del pronóstico",
+                                    summary = citiesSummary,
+                                    expanded = citiesExpanded,
+                                    onClick = { citiesExpanded = !citiesExpanded },
+                                )
+                                if (citiesExpanded) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = { setCities(ForecastParser.CITIES.toSet()) }) {
+                                            Text("Marcar todas")
+                                        }
+                                        TextButton(onClick = { setCities(emptySet()) }) { Text("Desmarcar todas") }
+                                    }
+                                    Column {
+                                        ForecastParser.CITIES.forEach { name ->
+                                            val checked = name in cities
+                                            CheckRow(name, checked) { on ->
+                                                setCities(if (on) cities + name else cities - name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsGroup("Palabras del meteorólogo") {
+                            SwitchRow(
+                                title = "Mostrar palabras del meteorólogo",
+                                description = "Muestra el comentario más reciente del pronosticador de la DMH.",
+                                checked = showComment,
+                                onCheckedChange = { on ->
+                                    showComment = on
+                                    prefs.save(currentConfig())
+                                },
+                            )
+                        }
+
+                        // Orden de los botones de la barra inferior
+                        SettingsGroup("Botones inferiores") {
+                            Text("Orden de los botones", style = MaterialTheme.typography.labelMedium)
+                            ReorderableSections(
+                                order = order,
+                                onReorder = {
+                                    order = it
+                                    prefs.save(currentConfig())
+                                },
+                            )
+                            HintText(
+                                "Arrastra el asa de la izquierda (las tres rayas) para cambiar el orden. Los botones de las secciones desactivadas " +
+                                        "(boletines o pronóstico y comentarios) no aparecen, aunque tengan lugar en la lista."
+                            )
+                        }
                     }
 
-                    release.apkUrl != null -> Button(onClick = { startDownload(release) }) {
-                        val size = if (release.apkSize > 0) " (${Updater.formatSize(release.apkSize)})" else ""
-                        Text("Descargar e instalar$size")
+                    // ---------------- Apariencia ----------------
+                    2 -> {
+                        SettingsGroup("Colores") {
+                            Column {
+                                OptionRow(
+                                    selected = dynamicOn,
+                                    label = if (dynamicSupported) "Dinámico (colores del teléfono)" else "Dinámico (requiere Android 12)",
+                                    enabled = dynamicSupported,
+                                ) { onThemeChange(theme.copy(dynamic = true)) }
+                                OptionRow(selected = !dynamicOn, label = "Manual") {
+                                    onThemeChange(theme.copy(dynamic = false))
+                                }
+                            }
+
+                            // Color del tema manual: círculos de colores; el elegido lleva un borde
+                            if (!dynamicOn) {
+                                val current = ACCENTS.firstOrNull { it.id == theme.accent } ?: ACCENTS[0]
+                                Text("Color: ${current.label}", style = MaterialTheme.typography.labelMedium)
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    ACCENTS.forEach { a ->
+                                        val isSelected = a.id == current.id
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(CircleShape)
+                                                .background(a.primaryLight)
+                                                .clickable { onThemeChange(theme.copy(accent = a.id)) }
+                                                .then(
+                                                    if (isSelected) {
+                                                        Modifier.border(
+                                                            3.dp,
+                                                            MaterialTheme.colorScheme.onSurface,
+                                                            CircleShape
+                                                        )
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsGroup("Modo") {
+                            Column {
+                                ThemeMode.values().forEach { m ->
+                                    OptionRow(selected = theme.mode == m, label = m.label) {
+                                        onThemeChange(theme.copy(mode = m))
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    else -> Text(
-                        "Este release no incluye un archivo APK; puedes verlo en GitHub.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    // ---------------- Acerca de ----------------
+                    else -> {
+                        SettingsGroup("Clima Paraguay") {
+                            Text("Versión actual: $currentVersion", style = MaterialTheme.typography.bodyLarge)
+
+                            // Búsqueda de actualizaciones en los Releases de GitHub
+                            OutlinedButton(
+                                enabled = !checking && !downloading,
+                                onClick = { checkUpdates() },
+                            ) { Text(if (checking) "Buscando…" else "Buscar actualizaciones") }
+                            if (checking) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            updateMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+
+                            OutlinedButton(onClick = { openUrl(ctx, REPO_URL) }) { Text("Ver repositorio en GitHub") }
+                        }
+
+                        // Versión nueva encontrada: notas, descarga con progreso e instalación
+                        update?.let { release ->
+                            val shape = RoundedCornerShape(12.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .border(1.dp, MaterialTheme.colorScheme.primary, shape)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "Nueva versión disponible: ${release.versionName}",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text("Tienes la versión $currentVersion.", style = MaterialTheme.typography.bodySmall)
+                                if (release.notes.isNotBlank()) {
+                                    Text(
+                                        release.notes.trim(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 8,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+
+                                val ready = downloadedFile
+                                when {
+                                    downloading -> {
+                                        Text(
+                                            if (progress >= 0f) "Descargando… ${(progress * 100).toInt()} %" else "Descargando…",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        if (progress >= 0f) {
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                        }
+                                        Text(
+                                            "Mantén esta pantalla abierta hasta que termine.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+
+                                    ready != null -> Button(onClick = { startInstall(ready) }) {
+                                        Text("Instalar versión ${release.versionName}")
+                                    }
+
+                                    release.apkUrl != null -> Button(onClick = { startDownload(release) }) {
+                                        val size =
+                                            if (release.apkSize > 0) " (${Updater.formatSize(release.apkSize)})" else ""
+                                        Text("Descargar e instalar$size")
+                                    }
+
+                                    else -> Text(
+                                        "Este release no incluye un archivo APK; puedes verlo en GitHub.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
+
+                                TextButton(onClick = {
+                                    openUrl(
+                                        ctx,
+                                        release.pageUrl
+                                    )
+                                }) { Text("Ver release en GitHub") }
+                            }
+                        }
+                    }
                 }
-
-                TextButton(onClick = { openUrl(ctx, release.pageUrl) }) { Text("Ver release en GitHub") }
             }
         }
-
-        OutlinedButton(onClick = { openUrl(ctx, REPO_URL) }) { Text("Ver repositorio en GitHub") }
     }
 }
