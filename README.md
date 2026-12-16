@@ -1,26 +1,32 @@
 # Clima Paraguay
 
-App Android que vigila los avisos meteorológicos de la Dirección de Meteorología e Hidrología de Paraguay y envía una notificación cuando un aviso incluye alguno de los departamentos que elegiste.
+App Android que vigila los avisos meteorológicos de la Dirección de Meteorología e Hidrología de Paraguay y envía una notificación cuando un aviso incluye alguno de los departamentos que elegiste. Opcionalmente, también avisa de los boletines especiales y muestra el pronóstico y las palabras del meteorólogo.
 
-Fuente de datos: <https://www.meteorologia.gov.py/avisos/>
+Fuentes de datos (Dirección de Meteorología e Hidrología):
+
+- Avisos: <https://www.meteorologia.gov.py/avisos/>
+- Boletines especiales: <https://www.meteorologia.gov.py/boletin-especial/>
+- Pronóstico: <https://www.meteorologia.gov.py/pronostico/>
+- Palabras del Meteorólogo: <https://www.meteorologia.gov.py/metcoment/>
 
 ## Funciones
 
-- Pantalla principal con pestañas en la barra inferior (que se pueden reordenar en Configuración) para ver:
+- Barra inferior con pestañas (se cambia tocándolas o deslizando hacia los lados). Las secciones desactivadas se ocultan, se pueden reordenar y **Configuración** siempre queda al final:
   - **Avisos**: último aviso guardado con formato (título, fenómeno esperado destacado y departamentos elegidos resaltados con otro color de letra).
-  - **Pronóstico**: pronóstico del tiempo para diferentes ciudades de Paraguay (configurable en Configuración).
-  - **Meteorólogo**: último comentario de "Palabras del Meteorólogo".
+  - **Boletín**: último boletín meteorológico especial, con su imagen. Aparece si activas *Boletines especiales*.
+  - **Pronóstico**: pronóstico de hoy y los dos días siguientes para las ciudades elegidas (por defecto, Asunción) y el último comentario de "Palabras del Meteorólogo".
 - **Imagen del aviso**: si la página publica una imagen junto al aviso (por ejemplo, el mapa de zonas afectadas), la app la descarga y la muestra bajo el texto. La imagen se borra cuando sale un aviso nuevo o cuando la página ya no tiene aviso. Al tocarla se abre a pantalla completa con zoom (dos dedos), desplazamiento y doble toque para restablecer.
-- Al abrir la app se hace una actualización automática (también se puede actualizar deslizando hacia arriba/abajo con *Pull to Refresh* o tocando el icono de actualizar) y siempre se muestra el último aviso guardado.
+- **Boletines especiales** (opcional): un boletín nuevo se notifica aunque no nombre departamentos; si menciona alguno de los elegidos, la notificación lo indica. Si el cartel se publica en PDF, se muestra su primera página como imagen.
+- Al abrir la app o volver a ella se actualiza automáticamente. También puedes actualizar deslizando el contenido hacia abajo (*Pull to Refresh*). Se muestra la fecha y hora de la última actualización.
 - Se guardan todos los avisos nuevos que publica la página, mencionen o no tus departamentos. Cuando la página dice que no hay aviso vigente, se borra el aviso guardado y su imagen.
 - Notificación solo cuando el aviso es nuevo o cambió y menciona alguno de los departamentos elegidos, para no repetir alertas.
 - Sin notificaciones mientras la app está abierta: el aviso ya se ve en pantalla.
-- Botones para **Copiar aviso** (al portapapeles) y **Abrir página** (en el navegador).
-- Pantalla de **Configuración** (icono de tuerca), dividida en pestañas superiores:
-  - **Notificaciones**: monitoreo activado o desactivado, selección de uno o varios de los 18 departamentos (incluye Asunción como capital) en un menú desplegable, boletines especiales y intervalo de revisión de 15, 30, 45 o 60 minutos.
-  - **Pantalla**: activar o desactivar la tarjeta de pronóstico, elegir ciudades a mostrar, activar o desactivar las palabras del meteorólogo, y personalizar el orden de las pestañas en la barra inferior.
-  - **Apariencia**: colores dinámicos del teléfono (Android 12 o superior) o tema manual con cinco colores a elegir, y modo claro, oscuro o el del sistema.
-  - **Acerca de**: muestra la versión instalada, permite **buscar actualizaciones** automáticamente en los Releases de GitHub (y avisa una vez por versión nueva), descargar el APK nuevo con barra de progreso e instalarlo, y tiene un botón para abrir el repositorio del proyecto.
+- Botones para **abrir la página** de cada sección en el navegador y para **copiar** el aviso, el boletín o el comentario del meteorólogo.
+- Pestaña de **Configuración**, dividida en secciones superiores:
+  - **Notificaciones**: activar o desactivar las notificaciones (revisión en segundo plano), boletines especiales, selección de uno o varios de los 18 departamentos (incluye Asunción como capital) e intervalo de revisión de 15, 30, 45 o 60 minutos.
+  - **Pantalla**: activar o desactivar el pronóstico, elegir las ciudades, activar o desactivar las palabras del meteorólogo y ordenar los botones de la barra inferior arrastrándolos.
+  - **Apariencia**: colores dinámicos del teléfono (Android 12 o superior) o tema manual con cinco colores (azul, verde, rojo, naranja y morado), y modo claro, oscuro o el del sistema.
+  - **Acerca de**: versión instalada, **buscar actualizaciones** en los Releases de GitHub (también avisa al abrir la app, una vez por versión nueva), descarga e instalación del APK y enlace al repositorio.
 - Los cambios de configuración se guardan al instante.
 - Coincidencia por palabra completa, por lo que "Alto Paraguay" no se confunde con "Alto Paraná".
 
@@ -42,14 +48,14 @@ Fuente de datos: <https://www.meteorologia.gov.py/avisos/>
 
 ## Uso
 
-1. Toca el icono de tuerca para abrir la **Configuración**.
-2. En la sección **Notificaciones**, abre el menú **Departamentos** y marca los que quieres vigilar.
-3. Elige cada cuántos minutos revisar (15, 30, 45 o 60) y activa el **Monitoreo**.
-4. En la sección **Pantalla**, puedes configurar qué ciudades ver en el pronóstico y el orden de las pestañas en la barra inferior.
-5. Vuelve a la pantalla principal. Opcional: desliza hacia abajo para actualizar y comprobar que funciona.
-6. Si el aviso trae imagen, toca la imagen para verla ampliada.
+1. Abre la pestaña **Configuración** (icono de tuerca) en la barra inferior.
+2. En **Notificaciones**, abre **Departamentos a vigilar** y marca los que quieras.
+3. Elige cada cuántos minutos revisar (15, 30, 45 o 60) y activa **Notificaciones**. Si quieres, activa también **Boletines especiales**.
+4. En **Pantalla**, elige las ciudades del pronóstico y el orden de los botones inferiores.
+5. Vuelve a **Avisos**. Opcional: desliza hacia abajo para actualizar y comprobar que funciona.
+6. Si el aviso o el boletín traen imagen, tócala para verla ampliada.
 
-Android ejecuta las revisiones periódicas de forma puntual mediante alarmas exactas y respaldadas por WorkManager.
+Las revisiones periódicas se programan con alarmas y se ejecutan con WorkManager. La hora exacta puede variar según la batería, la red y si concediste el permiso de alarmas y recordatorios.
 
 ## Actualizar la app
 
@@ -115,19 +121,19 @@ Para publicar a mano: sube `versionCode` y `versionName`, compila, y en GitHub e
 
 | Archivo | Función |
 | --- | --- |
-| `MainActivity.kt` | Actividad principal con navegación por pestañas inferiores (Avisos, Pronóstico, Meteorólogo) y actualización por *Pull to Refresh* |
+| `MainActivity.kt` | Actividad principal con navegación por pestañas inferiores (Avisos, Boletín, Pronóstico y Configuración) y actualización por *Pull to Refresh* |
 | `SettingsScreen.kt` | Pantalla de configuración dividida en pestañas (Notificaciones, Pantalla, Apariencia, Acerca de) |
 | `UpdateChecker.kt` | Consulta de releases en GitHub, descarga del APK e inicio de la instalación con barra de progreso |
-| `ForecastParser.kt` | Análisis y extracción del pronóstico por ciudades y las palabras del meteorólogo |
+| `ForecastParcer.kt` | Análisis y extracción del pronóstico por ciudades y las palabras del meteorólogo |
 | `res/xml/file_paths.xml` | Carpeta compartida con el FileProvider para la instalación del APK descargado |
 | `AppTheme.kt` | Ajustes de apariencia, modos claros/oscuros y colores de acento |
 | `AlertFormatter.kt` | Formato y resaltado del texto de los avisos meteorológicos |
-| `CheckWorker.kt` | Revisión en segundo plano, descarga de imágenes y notificaciones |
+| `CheckWorker.kt` | Revisión en segundo plano, descarga de imágenes, boletines, pronóstico y notificaciones |
 | `AlarmScheduler.kt` | Programación de alarmas exactas para las revisiones periódicas |
 | `WatcherReceivers.kt` | Receptores de la alarma y del reinicio del dispositivo |
 | `ClimaApp.kt` | Control del ciclo de vida para detectar si la app está en primer plano |
 | `Departments.kt` | Listado de departamentos de Paraguay y coincidencia por palabra completa |
-| `SnapshotStore.kt` | Guardado persistente del aviso, pronósticos y comentarios |
+| `SnapshotStore.kt` | Lectura del texto y las imágenes de las páginas, y guardado del aviso y el boletín |
 | `Prefs.kt` | Gestión de preferencias, configuración y orden de secciones |
 | `release.ps1` | Script PowerShell para compilar y publicar releases en GitHub |
 | `java17.ps1` | Configuración de JDK 17 para PowerShell |
