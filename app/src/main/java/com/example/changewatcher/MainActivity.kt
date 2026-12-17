@@ -11,9 +11,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,9 +33,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.PagerDefaults
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -60,13 +54,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +84,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -113,10 +109,11 @@ import java.util.Locale
  *    el contenido hacia abajo (ver [PullToRefresh]).
  *  - [SettingsScreen]: notificaciones, pantalla, apariencia y acerca de (ver SettingsScreen.kt).
  *
- * Entre las pestañas de la barra inferior también se puede cambiar deslizando el dedo hacia los lados: las
- * pestañas están en un paginador, así que mientras se desliza se ve la página vecina entrar junto a la actual.
- * En Configuración el deslizamiento cambia entre sus propias secciones y, al llegar a la primera o a la
- * última, sigue con las pestañas.
+ * Se cambia de pestaña tocando los botones de la barra inferior (no hay deslizamiento lateral). Solo se
+ * compone la pestaña abierta. Configuración ocupa toda la pantalla: mientras se está en ella la barra inferior
+ * se oculta y se vuelve con la flecha de su cabecera o con el botón Atrás del teléfono.
+ * Cada vez que la app sale de primer plano (sin ser una rotación), la próxima vez que se abra empieza en la
+ * primera pestaña (ver [NavState]).
  *
  *    Bajo los avisos se muestran, si están activados en Configuración, el pronóstico de las ciudades elegidas
  *    ([ForecastCard]) y el último comentario de «Palabras del Meteorólogo» ([CommentCard]); ambos los guarda
@@ -148,6 +145,9 @@ private fun enqueueRefresh(ctx: Context) {
 /** Id de la pestaña de Configuración en la barra inferior (las demás pestañas usan el id de [Sections]). */
 private const val SETTINGS_TAB = "settings"
 
+/** Valor de [NavState.tab] que significa «la primera pestaña de la barra inferior» (según el orden actual). */
+private const val FIRST_TAB = ""
+
 /** Ids de las secciones que se muestran según los ajustes, en el orden elegido (los avisos siempre se muestran). */
 private fun visibleSectionIds(cfg: WatchConfig): List<String> = cfg.sectionOrder.filter { id ->
     when (id) {
@@ -158,23 +158,46 @@ private fun visibleSectionIds(cfg: WatchConfig): List<String> = cfg.sectionOrder
     }
 }
 
+/**
+ * Navegación actual. Vive en un ViewModel: sobrevive a rotaciones, pero no a cerrar la app ni a que el sistema
+ * la mate, y [MainActivity.onStop] la reinicia al salir; así al volver siempre se abre la primera pestaña.
+ */
+class NavState : ViewModel() {
+    /**
+     * Pestaña abierta: el id de una sección, SETTINGS_TAB (Configuración) o [FIRST_TAB] (vacío = la que esté
+     * primera según el orden elegido en Configuración, que se calcula al mostrarla).
+     */
+    var tab by mutableStateOf(FIRST_TAB)
+
+    /** Sección abierta dentro de Configuración (0 = Notificaciones). */
+    var settingsPage by mutableIntStateOf(0)
+
+    /** Vuelve al estado inicial: primera pestaña y primera sección de Configuración. */
+    fun reset() {
+        tab = FIRST_TAB
+        settingsPage = 0
+    }
+}
+
 /** Actividad de entrada (la que se abre desde el icono o desde la notificación). */
 class MainActivity : ComponentActivity() {
 
     /** Sube cada vez que la app pasa a primer plano; la pantalla reacciona lanzando una revisión. */
     private var refreshTick by mutableIntStateOf(0)
 
-    @OptIn(ExperimentalFoundationApi::class)
+    private lateinit var nav: NavState
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        nav = ViewModelProvider(this)[NavState::class.java]
         setContent {
             val prefs = remember { Prefs(this) }
             // Ajustes de apariencia: al cambiarlos en Configuración, los colores se actualizan al instante
             var theme by remember { mutableStateOf(prefs.loadTheme()) }
-            // Pestaña abierta: el id de una sección o SETTINGS_TAB (Configuración)
-            var tab by rememberSaveable { mutableStateOf("alerts") }
-            // Sección abierta dentro de Configuración (0 = Notificaciones); se conserva al ir a otra pestaña y volver
-            var settingsPage by rememberSaveable { mutableIntStateOf(0) }
+            // Pestaña abierta (id de una sección o SETTINGS_TAB) y sección abierta dentro de Configuración;
+            // se guardan en [NavState], que se reinicia cada vez que la app sale de primer plano
+            var tab by nav::tab
+            var settingsPage by nav::settingsPage
             // Versión nueva de la que se avisa con el diálogo (null = no hay nada que mostrar)
             var updateVersion by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -206,77 +229,57 @@ class MainActivity : ComponentActivity() {
                 // Se vuelven a leer de los ajustes cada vez que cambia la pestaña (así se ven los cambios hechos en Configuración).
                 val tabs = remember(tab) { visibleSectionIds(prefs.load()) + SETTINGS_TAB }
                 val currentTab = if (tab in tabs) tab else tabs.first()
-                // Las pestañas están en un paginador: al deslizar se ve la página vecina entrar junto a la actual
-                val pagerState =
-                    rememberPagerState(initialPage = tabs.indexOf(currentTab).coerceAtLeast(0)) { tabs.size }
-                val latestTabs by rememberUpdatedState(tabs)
-                // Paginador -> pestaña: al terminar de deslizar se anota en cuál quedó
-                LaunchedEffect(pagerState) {
-                    snapshotFlow { pagerState.settledPage }.collect { p -> latestTabs.getOrNull(p)?.let { tab = it } }
-                }
-                // Pestaña -> paginador: toques en la barra inferior, botón Atrás, aviso de actualización o cambios en la lista
-                LaunchedEffect(currentTab, tabs) {
-                    val index = tabs.indexOf(currentTab)
-                    if (index >= 0 && pagerState.currentPage != index) pagerState.animateScrollToPage(index)
-                }
-                // Pestaña que se está viendo (cambia a mitad de camino mientras se desliza)
-                val shownTab = tabs.getOrNull(pagerState.currentPage) ?: currentTab
+                val inSettings = currentTab == SETTINGS_TAB
                 Surface(Modifier.fillMaxSize()) {
-                    // El botón Atrás del teléfono vuelve de Configuración a la primera sección
-                    BackHandler(enabled = shownTab == SETTINGS_TAB) { tab = tabs.first() }
+                    // El botón Atrás del teléfono vuelve de Configuración a la primera pestaña (con el orden ya actualizado)
+                    BackHandler(enabled = inSettings) { tab = FIRST_TAB }
                     Column(Modifier.fillMaxSize()) {
-                        HorizontalPager(
-                            state = pagerState,
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            // Más ágil: asienta más rápido y cambia de página con menos recorrido (25 % en vez de 50 %);
-                            // la página vecina ya está lista antes de empezar a arrastrar
-                            flingBehavior = PagerDefaults.flingBehavior(
-                                state = pagerState,
-                                snapAnimationSpec = spring(stiffness = Spring.StiffnessMedium),
-                                snapPositionalThreshold = 0.25f,
-                            ),
-                            beyondBoundsPageCount = 1,
-                            key = { index -> tabs.getOrNull(index) ?: index },
-                        ) { index ->
-                            val id = tabs.getOrNull(index) ?: return@HorizontalPager
-                            if (id == SETTINGS_TAB) {
-                                SettingsScreen(
-                                    theme = theme,
-                                    onThemeChange = {
-                                        theme = it
-                                        prefs.saveTheme(it)
-                                    },
-                                    page = settingsPage,
-                                    onPageChange = { settingsPage = it },
-                                )
-                            } else {
-                                WatcherScreen(section = id)
+                        // Solo se compone la pestaña abierta; key evita arrastrar estado de una pestaña a otra
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            key(currentTab) {
+                                if (inSettings) {
+                                    SettingsScreen(
+                                        theme = theme,
+                                        onThemeChange = {
+                                            theme = it
+                                            prefs.saveTheme(it)
+                                        },
+                                        page = settingsPage,
+                                        onPageChange = { settingsPage = it },
+                                        onBack = { tab = FIRST_TAB },
+                                    )
+                                } else {
+                                    WatcherScreen(section = currentTab)
+                                }
                             }
                         }
-                        NavigationBar {
-                            tabs.forEach { id ->
-                                NavigationBarItem(
-                                    selected = id == shownTab,
-                                    onClick = { tab = id },
-                                    icon = {
-                                        Icon(
-                                            if (id == SETTINGS_TAB) Icons.Filled.Settings else sectionIcon(id),
-                                            contentDescription = if (id == SETTINGS_TAB) "Configuración" else Sections.label(
-                                                id
-                                            ),
-                                        )
-                                    },
-                                    // Con cinco botones el espacio es poco: letra pequeña, una sola línea y sin cortar palabras
-                                    label = {
-                                        Text(
-                                            if (id == SETTINGS_TAB) "Ajustes" else Sections.label(id),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                        )
-                                    },
-                                )
+                        // Configuración ocupa toda la pantalla: la barra inferior solo se ve en las demás pestañas
+                        if (!inSettings) {
+                            NavigationBar {
+                                tabs.forEach { id ->
+                                    NavigationBarItem(
+                                        selected = id == currentTab,
+                                        onClick = { tab = id },
+                                        icon = {
+                                            Icon(
+                                                if (id == SETTINGS_TAB) Icons.Filled.Settings else sectionIcon(id),
+                                                contentDescription = if (id == SETTINGS_TAB) "Configuración" else Sections.label(
+                                                    id
+                                                ),
+                                            )
+                                        },
+                                        // Con cinco botones el espacio es poco: letra pequeña, una sola línea y sin cortar palabras
+                                        label = {
+                                            Text(
+                                                if (id == SETTINGS_TAB) "Ajustes" else Sections.label(id),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            )
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -307,6 +310,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         refreshTick++
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Al salir de la app (no al rotar la pantalla) se reinicia la navegación: al volver, primera pestaña
+        if (!isChangingConfigurations) nav.reset()
     }
 }
 
