@@ -8,15 +8,9 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.PagerDefaults
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -42,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.size
@@ -50,8 +45,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ScrollableTabRow
-import androidx.compose.material3.Tab
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -67,7 +62,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,8 +84,10 @@ import kotlin.math.abs
 /*
  * SettingsScreen.kt
  *
- * Pantalla de configuración, dividida en cuatro secciones con pestañas arriba (también se cambia de una a otra
- * deslizando el dedo hacia los lados; se ve la sección vecina mientras se desliza):
+ * Pantalla de configuración, dividida en cuatro secciones con pestañas arriba (se cambia de una a otra con una barra
+ * inferior con iconos, como la de la pantalla principal; no hay deslizamiento lateral). Ocupa toda la pantalla: la
+ * barra inferior de la app no se muestra mientras se está aquí (solo la de estas secciones) y se vuelve con la
+ * flecha de la cabecera o con el botón Atrás del teléfono:
  *  - Notificaciones: interruptor principal, boletines especiales, departamentos a vigilar e intervalo de revisión.
  *  - Pantalla: pronóstico, palabras del meteorólogo y orden de los botones inferiores.
  *  - Apariencia: colores y modo claro u oscuro.
@@ -303,6 +299,20 @@ private fun ReorderableSections(order: List<String>, onReorder: (List<String>) -
     }
 }
 
+/** Flecha de volver, con el trazo del icono Material "Arrow back". */
+private val BackArrowIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "ArrowBack",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).addPath(
+        pathData = addPathNodes("M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z"),
+        fill = SolidColor(Color.Black),
+    ).build()
+}
+
 /** Asa para arrastrar (tres rayas), con el trazo del icono Material "Drag handle". */
 private val DragHandleIcon: ImageVector by lazy {
     ImageVector.Builder(
@@ -423,21 +433,22 @@ private fun CheckRow(label: String, checked: Boolean, onCheckedChange: (Boolean)
 }
 
 /**
- * Pantalla de configuración, dividida en secciones con pestañas arriba. También se cambia de sección
- * deslizando el dedo hacia los lados.
+ * Pantalla de configuración a pantalla completa, dividida en secciones con una barra inferior con iconos.
+ * Se cambia de sección tocando su botón.
  *
  * @param theme ajustes de apariencia actuales.
  * @param onThemeChange se llama con los ajustes nuevos cuando el usuario cambia la apariencia.
  * @param page índice de la sección abierta (0 = Notificaciones … [SETTINGS_ABOUT_PAGE] = Acerca de).
  * @param onPageChange se llama cuando el usuario cambia de sección, con el índice nuevo.
+ * @param onBack se llama al tocar la flecha de la cabecera (vuelve a las pestañas principales).
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SettingsScreen(
     theme: ThemeSettings,
     onThemeChange: (ThemeSettings) -> Unit,
     page: Int = 0,
     onPageChange: (Int) -> Unit = {},
+    onBack: () -> Unit = {},
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { Prefs(ctx) }
@@ -617,55 +628,28 @@ fun SettingsScreen(
     val dynamicOn = theme.dynamic && dynamicSupported
     val startPage = page.coerceIn(0, SETTINGS_PAGES.lastIndex)
 
-    // Las secciones están en un paginador: al deslizar se ve la sección vecina entrar junto a la actual.
-    // Si se desliza hacia atrás desde la primera (o hacia delante desde la última), el gesto pasa al paginador
-    // de las pestañas de la pantalla principal.
-    val pagerState = rememberPagerState(initialPage = startPage) { SETTINGS_PAGES.size }
-    val selectedPage = pagerState.currentPage
-
-    // Paginador -> ajustes: al terminar de deslizar se avisa de la sección en la que quedó
-    LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.collect { onPageChange(it) }
-    }
-    // Ajustes -> paginador: al tocar una pestaña (o abrir «Acerca de» desde el aviso de actualización) se desliza hasta ella
-    LaunchedEffect(page) {
-        val target = page.coerceIn(0, SETTINGS_PAGES.lastIndex)
-        if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
-    }
+    // Sección abierta: la fija el padre (así se conserva al salir y volver, y se puede abrir «Acerca de» directo)
+    val selectedPage = startPage
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Text(
-            "Configuración",
-            style = MaterialTheme.typography.headlineMedium,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
-        )
-
-        // Pestañas de las secciones; se pueden tocar o cambiar deslizando el dedo sobre el contenido
-        ScrollableTabRow(selectedTabIndex = selectedPage, edgePadding = 8.dp) {
-            SETTINGS_PAGES.forEachIndexed { i, title ->
-                Tab(
-                    selected = i == selectedPage,
-                    onClick = { onPageChange(i) },
-                    text = { Text(title, maxLines = 1, softWrap = false) },
-                )
+        // Cabecera: flecha para volver a las pestañas principales y el título
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(BackArrowIcon, contentDescription = "Volver")
             }
+            Text("Configuración", style = MaterialTheme.typography.headlineMedium)
         }
 
-        // Cada sección es una página con su propio desplazamiento vertical
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-            // Más ágil: asienta más rápido y cambia de sección con menos recorrido; la vecina ya está lista
-            flingBehavior = PagerDefaults.flingBehavior(
-                state = pagerState,
-                snapAnimationSpec = spring(stiffness = Spring.StiffnessMedium),
-                snapPositionalThreshold = 0.25f,
-            ),
-            beyondBoundsPageCount = 1,
-        ) { pageIndex ->
+        // Solo se compone la sección abierta, con su propio desplazamiento vertical (se reinicia al cambiar de sección)
+        val pageIndex = selectedPage
+        key(pageIndex) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -983,5 +967,57 @@ fun SettingsScreen(
                 }
             }
         }
+
+        // Barra inferior con las secciones de Configuración (mismo estilo que la de la pantalla principal)
+        NavigationBar {
+            SETTINGS_PAGES.forEachIndexed { i, title ->
+                NavigationBarItem(
+                    selected = i == selectedPage,
+                    onClick = { onPageChange(i) },
+                    icon = { Icon(SETTINGS_PAGE_ICONS[i], contentDescription = title) },
+                    label = {
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
+                    },
+                )
+            }
+        }
     }
+}
+
+/** Arma un icono de 24x24 a partir del trazo de un icono Material. */
+private fun settingsIcon(name: String, path: String): ImageVector =
+    ImageVector.Builder(
+        name = name,
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).addPath(pathData = addPathNodes(path), fill = SolidColor(Color.Black)).build()
+
+/** Iconos de las secciones de Configuración, en el mismo orden que [SETTINGS_PAGES]: campana, teléfono, paleta e información. */
+private val SETTINGS_PAGE_ICONS: List<ImageVector> by lazy {
+    listOf(
+        settingsIcon(
+            "Notifications",
+            "M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zM18,16v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z"
+        ),
+        settingsIcon(
+            "Smartphone",
+            "M17,1.01L7,1c-1.1,0 -2,0.9 -2,2v18c0,1.1 0.9,2 2,2h10c1.1,0 2,-0.9 2,-2V3c0,-1.1 -0.9,-1.99 -2,-1.99zM17,19H7V5h10v14z"
+        ),
+        settingsIcon(
+            "Palette",
+            "M12,3c-4.97,0 -9,4.03 -9,9s4.03,9 9,9c0.83,0 1.5,-0.67 1.5,-1.5 0,-0.39 -0.15,-0.74 -0.39,-1.01 -0.23,-0.26 -0.38,-0.61 -0.38,-0.99 0,-0.83 0.67,-1.5 1.5,-1.5H16c2.76,0 5,-2.24 5,-5 0,-4.42 -4.03,-8 -9,-8zM6.5,12c-0.83,0 -1.5,-0.67 -1.5,-1.5S5.67,9 6.5,9 8,9.67 8,10.5 7.33,12 6.5,12zM9.5,8C8.67,8 8,7.33 8,6.5S8.67,5 9.5,5s1.5,0.67 1.5,1.5S10.33,8 9.5,8zM14.5,8c-0.83,0 -1.5,-0.67 -1.5,-1.5S13.67,5 14.5,5s1.5,0.67 1.5,1.5S15.33,8 14.5,8zM17.5,12c-0.83,0 -1.5,-0.67 -1.5,-1.5S16.67,9 17.5,9s1.5,0.67 1.5,1.5S18.33,12 17.5,12z"
+        ),
+        settingsIcon(
+            "Info",
+            "M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2L11,7h2v2z"
+        ),
+    )
 }
